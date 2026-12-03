@@ -9,6 +9,15 @@
 - session 的事件历史和消息由应用层接口管理；示例使用内存实现。每个 session 共享独立 workspace，示例使用临时目录，服务退出时清理。
 - backend、session 存储和 workspace 都有接口，便于替换为 sandbox、数据库或 blob 存储实现。
 
+## 与 dsh 桌面客户端共存
+
+桥接程序每一轮都会启动一个 `dsh headless` 子进程。headless 默认把会话日志写到 `~/.dsh/sessions`，与桌面客户端共用同一个存储；由于这里的工作目录是临时目录，桌面客户端的侧边栏会出现一堆按临时路径分组的「未命名 session」。
+
+因此桥接程序会通过 `--patch` 覆盖 `session-persistence-jsonl` 的 `root`，把这些会话写到独立目录：
+
+- 默认使用临时目录，turn 结束后自动清理，不会在桌面客户端留下任何记录。
+- 若需要保留日志排查问题，可设置 `DSH_BRIDGE_SESSION_ROOT=/绝对路径`，此时日志会保留在该目录，程序不会删除它。
+
 ## 使用
 
 复制示例配置并填写应用 API Key 和模型 API Key：

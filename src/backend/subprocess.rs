@@ -1,4 +1,10 @@
-use std::{env, fs, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -28,46 +34,82 @@ impl SubprocessTurnRunner {
     }
 }
 
-struct TemporaryModelPatch(PathBuf);
+/// Per-turn patch for the headless dsh subprocess.
+///
+/// Besides selecting the app's model, it redirects `session-persistence-jsonl`
+/// to a private root. Otherwise every headless turn writes a new session into
+/// `~/.dsh/sessions` — the same store the dsh desktop client reads — which
+/// clutters its sidebar with unnamed sessions for our temporary workspaces.
+struct TemporaryPatch {
+    /// Temp directory holding the patch file and, by default, the session logs.
+    dir: PathBuf,
+    patch: PathBuf,
+}
 
-impl TemporaryModelPatch {
+impl TemporaryPatch {
     fn create(model: &crate::config::ModelConfig) -> Result<Self, String> {
-        let path = env::temp_dir().join(format!("dsh-model-{}.json", Uuid::new_v4()));
-        let patch = serde_json::json!([
-            {
-                "id": "llm-pi-ai",
-                "config": {
-                    "providers": {
-                        "app-openai": {
-                            "apiKeyEnv": "DSH_APP_MODEL_API_KEY",
-                            "api": "openai-completions",
-                            "baseURL": model.base_url,
-                            "models": [{"id": model.model}]
-                        }
-                    }
-                }
-            },
-            {
-                "id": "agent-default-model",
-                "config": {
-                    "provider": "app-openai",
-                    "model": model.model
-                }
+        let dir = env::temp_dir().join(format!("dsh-bridge-{}", Uuid::new_v4()));
+        fs::create_dir(&dir).map_err(|e| format!("create dsh patch dir: {e}"))?;
+
+        // An explicit override keeps the logs (useful for debugging) and is
+        // never removed by us. Without it, logs live inside `dir` and are
+        // deleted together with it once the turn finishes.
+        let session_root = match env::var("DSH_BRIDGE_SESSION_ROOT") {
+            Ok(value) if !value.trim().is_empty() => {
+                let path = PathBuf::from(value);
+                fs::create_dir_all(&path)
+                    .map_err(|e| format!("create DSH_BRIDGE_SESSION_ROOT: {e}"))?;
+                fs::canonicalize(&path).unwrap_or(path)
             }
-        ]);
+            _ => dir.join("sessions"),
+        };
+
+        let patch = build_patch(model, &session_root);
+        let path = dir.join("patch.json");
         fs::write(
             &path,
-            serde_json::to_vec(&patch).map_err(|e| format!("encode dsh model patch: {e}"))?,
+            serde_json::to_vec(&patch).map_err(|e| format!("encode dsh patch: {e}"))?,
         )
-        .map_err(|e| format!("write dsh model patch: {e}"))?;
-        Ok(Self(path))
+        .map_err(|e| format!("write dsh patch: {e}"))?;
+        Ok(Self { dir, patch: path })
     }
 }
 
-impl Drop for TemporaryModelPatch {
+impl Drop for TemporaryPatch {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_dir_all(&self.dir);
     }
+}
+
+fn build_patch(model: &crate::config::ModelConfig, session_root: &Path) -> Value {
+    serde_json::json!([
+        {
+            "id": "llm-pi-ai",
+            "config": {
+                "providers": {
+                    "app-openai": {
+                        "apiKeyEnv": "DSH_APP_MODEL_API_KEY",
+                        "api": "openai-completions",
+                        "baseURL": model.base_url,
+                        "models": [{"id": model.model}]
+                    }
+                }
+            }
+        },
+        {
+            "id": "agent-default-model",
+            "config": {
+                "provider": "app-openai",
+                "model": model.model
+            }
+        },
+        {
+            "id": "session-persistence-jsonl",
+            "config": {
+                "root": session_root.to_string_lossy()
+            }
+        }
+    ])
 }
 
 #[async_trait]
@@ -77,7 +119,7 @@ impl TurnRunner for SubprocessTurnRunner {
         request: TurnRequest,
         output: Arc<dyn SessionPublisher>,
     ) -> Result<String, TurnError> {
-        let model_patch = TemporaryModelPatch::create(&request.model)?;
+        let patch = TemporaryPatch::create(&request.model)?;
         let prompt = format_prompt(&request.history, &request.prompt);
         let mut cancellation = request.cancellation;
         let mut command = Command::new(&self.command);
@@ -85,7 +127,7 @@ impl TurnRunner for SubprocessTurnRunner {
             .arg("--profile")
             .arg(&self.profile)
             .arg("--patch")
-            .arg(&model_patch.0)
+            .arg(&patch.patch)
             .arg("--json")
             .arg("-")
             .env("DSH_APP_ID", &request.app_id)
@@ -307,19 +349,20 @@ fn format_prompt(history: &[crate::session::ConversationMessage], prompt: &str) 
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
-    use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
+    use std::path::PathBuf;
 
     #[cfg(unix)]
-    use std::sync::Arc;
+    use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
 
-    use super::format_prompt;
-    use crate::session::{ConversationMessage, MessageRole};
+    use super::{build_patch, format_prompt};
+    use crate::{
+        config::ModelConfig,
+        session::{ConversationMessage, MessageRole},
+    };
 
     #[cfg(unix)]
     use crate::{
         backend::{TurnError, TurnRequest, TurnRunner},
-        config::ModelConfig,
         session::{InMemorySessionOutputFactory, SessionOutputFactory},
         workspace::{LocalWorkspaceFactory, WorkspaceFactory},
     };
@@ -391,6 +434,28 @@ mod tests {
     #[test]
     fn first_turn_is_not_wrapped_in_empty_context() {
         assert_eq!(format_prompt(&[], "hello"), "hello");
+    }
+
+    #[test]
+    fn patch_keeps_headless_session_logs_out_of_the_desktop_store() {
+        let root = PathBuf::from("/private/dsh-bridge-private-sessions");
+        let patch = build_patch(
+            &ModelConfig {
+                base_url: "https://example.test/v1".into(),
+                api_key: "test-key".into(),
+                model: "test-model".into(),
+            },
+            &root,
+        );
+        let rows = patch.as_array().unwrap();
+        let persistence = rows
+            .iter()
+            .find(|row| row["id"] == "session-persistence-jsonl")
+            .unwrap();
+        assert_eq!(
+            persistence["config"]["root"].as_str().unwrap(),
+            root.to_string_lossy()
+        );
     }
 
     #[cfg(unix)]
